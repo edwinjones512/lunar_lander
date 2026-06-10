@@ -363,6 +363,14 @@ export class LanderPhysics {
       r += 0.12;
     }
 
+    // Anti-flyaway: discourage sustained upward thrust when already high.
+    // Helps the raw policy learn not to "take off" even before live altitude guards kick in.
+    // (The live controller also has explicit caps — see LanderAI.js.)
+    if (heightAboveGround > 180 && this.vy < -0.1 && this.thrusting) {
+      // You are high and still thrusting upward — this often leads to screen exit or fuel waste
+      r -= 1.2 * Math.min(3, -this.vy);
+    }
+
     return r;
   }
 }

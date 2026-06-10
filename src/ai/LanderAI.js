@@ -18,6 +18,7 @@ export class LanderAI {
     this.hiddenSize = opts.hiddenSize ?? 32;
     this.learningRate = opts.learningRate ?? 0.008;
     this.gamma = opts.gamma ?? 0.99;
+    this.gaeLambda = opts.gaeLambda ?? 0.95; // GAE lambda for lower-variance advantages (0 = 1-step TD, 1 = MC)
     this.entropyCoef = opts.entropyCoef ?? 0.02;
     this.valueCoef = opts.valueCoef ?? 0.5; // weight for critic loss
     this.durationOptions = [1, 2, 3, 5, 8, 12]; // possible hold lengths in frames for thrust/rotation to allow sustained thrust
@@ -30,6 +31,10 @@ export class LanderAI {
     // For live play hold logic (so AI can sustain thrust instead of flickering)
     this._holdRemaining = 0;
     this._heldAction = 0;
+
+    // For preventing "only travel one direction" bias in live control
+    this._consecSameSide = 0;
+    this._lastDxSign = 0;
 
     // For human imitation learning
     this.isRecordingHuman = false;
@@ -150,8 +155,153 @@ export class LanderAI {
 
       // logits, durLogits, input etc. are disposed automatically by the surrounding tf.tidy
 
+      // Upright safety filter (only for live / non-training collection).
+      // This runs at decision time (when a new macro action+hold is chosen).
+      if (!isTrainingCollection && info && typeof info.angle === 'number') {
+        const rawAngle = info.angle;
+        const absA = Math.abs(rawAngle);
+        const tiltThreshold = 0.22;
+
+        // Small-to-moderate tilt: choose corrective rotation, but only when not already recovering
+        // with good angular velocity. This prevents rocking/oscillation while still stopping
+        // dangerous tilts. The per-frame logic in getAction provides the continuous safety net.
+        if (absA > tiltThreshold) {
+          if (this._shouldForceUprightCorrection(rawAngle, info && info.vAngle)) {
+            const corrective = rawAngle > 0 ? 2 /* left */ : 3 /* right */;
+            action = corrective;
+            hold = Math.max(2, Math.min(4, hold)); // prefer shorter holds for precision
+          }
+        }
+
+        // Hard safety: NEVER use main thruster (or any thrust combo) when inverted
+        // (pointing at or toward the ground). When cos(angle) <= 0.15 the thrust
+        // vector has almost no upward component — firing the engine would accelerate
+        // the lander toward the ground or add dangerous horizontal speed.
+        // Force a pure rotation corrective action instead.
+        const cosA = Math.cos(rawAngle);
+        if (cosA <= 0.15) {
+          const corrective = rawAngle > 0 ? 2 : 3;
+          action = corrective; // 2 or 3 = rotation only, explicitly no thrust (not 1/4/5)
+          hold = Math.max(3, Math.min(8, hold));
+        }
+
+        // Live altitude safety: prevent "long press" via the duration head (holds up to 12)
+        // when the lander is high up. Sustained main thrust at low y (high altitude) with
+        // upward or low vy can accelerate the lander off the top of the screen (y clamp at 30).
+        // We cap hold duration on thrust actions for live control only.
+        if (!isTrainingCollection && info && typeof info.y === 'number') {
+          const isHigh = info.y < 100;
+          const isVeryHigh = info.y < 60;
+          const actionIncludesThrust = [1, 4, 5].includes(action);
+          if (actionIncludesThrust) {
+            if (isVeryHigh) {
+              hold = Math.min(hold, 1); // minimal sustained thrust at extreme height
+            } else if (isHigh) {
+              hold = Math.min(hold, 2); // short bursts only when high
+            }
+          }
+        }
+
+        // Fuel conservation safety (live control only): prevent the AI from burning
+        // through fuel with repeated thrusting while never getting into a landing
+        // configuration and then running out of fuel (unable to brake).
+        // When fuel is low, only permit main thrust if we are low enough, falling
+        // dangerously, and close enough to the pad to justify the final burn.
+        if (!isTrainingCollection && info && typeof info.fuel === 'number' && typeof info.y === 'number') {
+          if (info.fuel < 100) {
+            const actionIncludesThrust = [1, 4, 5].includes(action);
+            if (actionIncludesThrust) {
+              const groundY = 540;
+              const padX = 400;
+              const heightAboveGround = groundY - info.y;
+              const dx = Math.abs((info.x || padX) - padX);
+              const vy = info.vy || 0;
+              const needsLandingBurn = heightAboveGround < 140 && vy > 0.35 && dx < 90;
+              if (!needsLandingBurn) {
+                if (action === 1) action = 0;
+                else if (action === 4) action = 2;
+                else if (action === 5) action = 3;
+                hold = Math.min(hold, 1);
+              }
+            }
+          }
+        }
+
+        // Avoid thrusting while moving upward (vy < 0). Thrusting when already ascending
+        // wastes fuel, sends the lander higher (often toward screen exit), and makes
+        // controlled descent/landing much harder. This makes such behavior much less
+        // likely in live control.
+        if (!isTrainingCollection && info && typeof info.vy === 'number') {
+          if (info.vy < -0.1) {
+            const actionIncludesThrust = [1, 4, 5].includes(action);
+            if (actionIncludesThrust) {
+              if (action === 1) action = 0;
+              else if (action === 4) action = 2;
+              else if (action === 5) action = 3;
+              hold = Math.min(hold, 1);
+            }
+          }
+        }
+
+        // Prevent one-direction bias at decision time: if far on one side, bias the
+        // sampled action/hold toward the corrective rotation to cross center.
+        if (!isTrainingCollection && info && typeof info.x === 'number') {
+          const dx = info.x - 400;
+          const sign = dx > 0 ? 1 : (dx < 0 ? -1 : 0);
+          if (sign !== 0 && Math.abs(dx) > 100) {
+            const corrective = sign > 0 ? 2 : 3;
+            const isAlreadyCorrective = (sign > 0 && (action === 2 || action === 4)) ||
+                                        (sign < 0 && (action === 3 || action === 5));
+            if (!isAlreadyCorrective) {
+              action = corrective;
+              hold = Math.max(2, Math.min(4, hold));
+            }
+          }
+        }
+
+        // Prevent hovering too high then falling/dropping onto the pad.
+        // When too high (very low y), disable main thrust entirely in live control.
+        // This stops the AI from maintaining a high hover (using thrust to stay up)
+        // and then releasing to "float" or fall from too high, which usually results
+        // in uncontrolled high-speed descent and crash. Gravity will naturally bring
+        // it down to a controllable altitude.
+        if (!isTrainingCollection && info && typeof info.y === 'number') {
+          if (info.y < 120) {
+            const actionIncludesThrust = [1, 4, 5].includes(action);
+            if (actionIncludesThrust) {
+              if (action === 1) action = 0;
+              else if (action === 4) action = 2;
+              else if (action === 5) action = 3;
+              hold = Math.min(hold, 1);
+            }
+          }
+        }
+      }
+
       return { action, hold };
     });
+  }
+
+  // Helper for live upright safety: decides whether to force a corrective rotation thruster.
+  // The key improvement for precision (no rocking): if the lander already has angular velocity
+  // in the direction that reduces |angle|, we skip forcing extra correction. This prevents
+  // over-correction and the resulting left-right rocking/oscillation around upright.
+  // We still force for very large tilts to guarantee we don't tip over.
+  _shouldForceUprightCorrection(rawAngle, vAngle) {
+    const absA = Math.abs(rawAngle);
+    const tiltThreshold = 0.22;
+    if (absA <= tiltThreshold) return false;
+
+    // For dangerous large tilts, always correct aggressively (safety > precision)
+    if (absA > 0.8) return true;
+
+    // Moderate tilt: only force correction if we are *not* already rotating back toward zero
+    // with meaningful speed. This damps the motion instead of banging it back and forth.
+    const desiredVSign = rawAngle > 0 ? -1 : 1;
+    const hasGoodRecovery = typeof vAngle === 'number' &&
+      Math.sign(vAngle) === desiredVSign &&
+      Math.abs(vAngle) > 0.0015;
+    return !hasGoodRecovery;
   }
 
   // Returns action index 0-5.
@@ -173,6 +323,147 @@ export class LanderAI {
       if (!isTrainingCollection) {
         this._heldAction = action;
         this._holdRemaining = macro.hold - 1; // current frame consumes one
+      }
+    }
+
+    // Per-frame live safety (the exact path used by GameScene when the player has
+    // given control to the AI via "AI Control" or SPACE).
+    // Velocity-aware correction: we only force the thruster when the current angular
+    // velocity is not already bringing the lander back upright. This eliminates the
+    // rocking/oscillating behavior while still providing strong protection against tipping.
+    if (!isTrainingCollection && info && typeof info.angle === 'number') {
+      const rawAngle = info.angle;
+      const vAngle = info.vAngle;
+      const absA = Math.abs(rawAngle);
+      const tiltThreshold = 0.22;
+      const cosA = Math.cos(rawAngle);
+
+      if (absA > tiltThreshold) {
+        if (this._shouldForceUprightCorrection(rawAngle, vAngle)) {
+          const corrective = rawAngle > 0 ? 2 : 3;
+          action = corrective;
+          this._heldAction = corrective;
+          // Shorter holds near the threshold or when some velocity exists => higher precision
+          const maxH = (absA < 0.4 && Math.abs(vAngle || 0) > 0.0005) ? 2 : 3;
+          if (this._holdRemaining > maxH) this._holdRemaining = maxH;
+        }
+      } else if (cosA <= 0.15) {
+        // Hard inverted: always force (safety critical)
+        const corrective = rawAngle > 0 ? 2 : 3;
+        action = corrective;
+        this._heldAction = corrective;
+        if (this._holdRemaining > 3) this._holdRemaining = 3;
+      }
+    }
+
+    // Per-frame high-altitude safety: even if a long thrust hold was previously
+    // decided, while the lander is high we cap (or kill) the remaining hold on
+    // thrust actions. This ensures the AI cannot "long press" thrust long enough
+    // to take off and exit the top of the screen (physics clamps y at 30).
+    if (!isTrainingCollection && info && typeof info.y === 'number' && this._holdRemaining > 0) {
+      const isHigh = info.y < 100;
+      const isVeryHigh = info.y < 60;
+      const heldIncludesThrust = [1, 4, 5].includes(this._heldAction);
+      if (heldIncludesThrust && isHigh) {
+        const maxHold = isVeryHigh ? 1 : 2;
+        if (this._holdRemaining > maxHold) {
+          this._holdRemaining = maxHold;
+        }
+        // At extreme height or with strong upward velocity, cut thrust entirely
+        // for this frame to guarantee no more upward acceleration from the AI.
+        if (isVeryHigh || (typeof info.vy === 'number' && info.vy < -0.3)) {
+          action = 0;
+          this._heldAction = 0;
+          this._holdRemaining = 0;
+        }
+      }
+    }
+
+    // Per-frame fuel conservation: even mid-hold, if fuel drops low, stop thrusting
+    // unless we are in a position that requires a landing burn. This directly prevents
+    // the failure mode of over-using thrusters, never landing, and running out of fuel.
+    if (!isTrainingCollection && info && typeof info.fuel === 'number' && typeof info.y === 'number') {
+      if (info.fuel < 100) {
+        const heldIncludesThrust = [1, 4, 5].includes(this._heldAction);
+        if (heldIncludesThrust) {
+          const groundY = 540;
+          const padX = 400;
+          const heightAboveGround = groundY - info.y;
+          const dx = Math.abs((info.x || padX) - padX);
+          const vy = info.vy || 0;
+          const needsLandingBurn = heightAboveGround < 140 && vy > 0.35 && dx < 90;
+          if (!needsLandingBurn) {
+            // kill the thrust part of the current action/hold
+            if (action === 1) action = 0;
+            else if (action === 4) action = 2;
+            else if (action === 5) action = 3;
+            this._heldAction = action;
+            this._holdRemaining = 0;
+          }
+        }
+      }
+    }
+
+    // Per-frame safety: make thrusting while moving upward (vy < 0) much less likely.
+    // If the AI is already ascending, firing main thrust accelerates it further up,
+    // wasting fuel and often causing it to exit the top of the screen or lose control
+    // for landing. We strip thrust (but preserve any corrective rotation) in live control.
+    if (!isTrainingCollection && info && typeof info.vy === 'number') {
+      if (info.vy < -0.1) {
+        const heldIncludesThrust = [1, 4, 5].includes(this._heldAction);
+        if (heldIncludesThrust || [1, 4, 5].includes(action)) {
+          // remove thrust component
+          if (action === 1) action = 0;
+          else if (action === 4) action = 2;
+          else if (action === 5) action = 3;
+          this._heldAction = action;
+          this._holdRemaining = 0;
+        }
+      }
+    }
+
+    // Per-frame: when too high (low y), strip thrust. This prevents the AI from
+    // hovering/maintaining high altitude with thrust and then dropping from too
+    // high ("floating" onto the pad from dangerous height, usually causing crash).
+    // With thrust disabled high up, gravity naturally descends the lander to a
+    // safer altitude where controlled approach is possible.
+    if (!isTrainingCollection && info && typeof info.y === 'number') {
+      if (info.y < 120) {
+        const heldIncludesThrust = [1, 4, 5].includes(this._heldAction);
+        if (heldIncludesThrust || [1, 4, 5].includes(action)) {
+          if (action === 1) action = 0;
+          else if (action === 4) action = 2;
+          else if (action === 5) action = 3;
+          this._heldAction = action;
+          this._holdRemaining = 0;
+        }
+      }
+    }
+
+    // Prevent "only travel one direction" bias in live control.
+    // If the lander stays on one side of the pad (consistent dx sign) for too long,
+    // force a corrective rotation to make it cross the center. This stops the AI
+    // from learning/exhibiting a persistent one-sided travel behavior.
+    if (!isTrainingCollection && info && typeof info.x === 'number') {
+      const dx = info.x - 400; // pad centered at 400
+      const sign = dx > 0 ? 1 : (dx < 0 ? -1 : 0);
+      if (sign !== 0) {
+        if (sign === this._lastDxSign) {
+          this._consecSameSide++;
+        } else {
+          this._consecSameSide = 1;
+          this._lastDxSign = sign;
+        }
+        if (this._consecSameSide > 60) {
+          // force rotation toward the opposite side / center
+          const corrective = sign > 0 ? 2 : 3; // right side -> left rotation, etc.
+          action = corrective;
+          this._heldAction = corrective;
+          this._holdRemaining = 3;
+          this._consecSameSide = 0;
+        }
+      } else {
+        this._consecSameSide = 0;
       }
     }
 
@@ -404,7 +695,7 @@ export class LanderAI {
     }
   }
 
-  // Compute discounted returns (GAE-like but simple Monte-Carlo returns)
+  // Compute discounted returns (used for value targets and for the duration head)
   _computeReturns(rewards) {
     const returns = new Array(rewards.length);
     let G = 0;
@@ -413,6 +704,22 @@ export class LanderAI {
       returns[t] = G;
     }
     return returns;
+  }
+
+  // Generalized Advantage Estimation (GAE).
+  // Much lower variance than pure MC (return - V) while still incorporating multi-step information.
+  // Used for the policy advantages. values must be same length as rewards (or padded).
+  _computeGAE(rewards, values) {
+    const advantages = new Array(rewards.length);
+    let gae = 0;
+    for (let t = rewards.length - 1; t >= 0; t--) {
+      const v = values[t] || 0;
+      const nextV = (t + 1 < values.length) ? (values[t + 1] || 0) : 0;
+      const delta = rewards[t] + this.gamma * nextV - v;
+      gae = delta + this.gamma * this.gaeLambda * gae;
+      advantages[t] = gae;
+    }
+    return advantages;
   }
 
   // Train for N episodes using Actor-Critic (policy gradient + value baseline) + entropy + curriculum.
@@ -472,7 +779,9 @@ export class LanderAI {
         sTensor.dispose();
       }
 
-      const advantages = returns.map((ret, i) => ret - (values[i] || 0));
+      // Use GAE for advantages (lower variance, better learning signal than raw MC returns - V).
+      // Value targets still use the full Monte-Carlo returns (good for the critic).
+      const advantages = this._computeGAE(traj.rewards, values);
 
       const advMean = advantages.reduce((a, b) => a + b, 0) / advantages.length;
       let advStd = Math.sqrt(advantages.reduce((a, b) => a + (b - advMean) ** 2, 0) / advantages.length) || 1;

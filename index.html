@@ -152,8 +152,9 @@
     async function init() {
       gameApi = await waitForGame();
 
-      // Create AI controller
-      ai = new LanderAI({ hiddenSize: 24 });
+      // Create AI controller. Larger hidden size gives the policy + value + duration heads
+      // more capacity to represent good landing behavior (was 24; 48 is a good balance for browser speed).
+      ai = new LanderAI({ hiddenSize: 48 });
       await ai.init(); // builds model
 
       // Set controller even for human mode, so recording logic in GameScene can access it
@@ -184,7 +185,7 @@
       };
 
       document.getElementById('btn-reset-ai').onclick = async () => {
-        ai = new LanderAI({ hiddenSize: 24 });
+        ai = new LanderAI({ hiddenSize: 48 });
         await ai.init();
         if (ai.clearHumanDemos) ai.clearHumanDemos();
         updateStatus('AI reset to random policy');
@@ -268,8 +269,11 @@
         setTrainingUI(false);
       };
 
-      // New: pure evaluation (no training, low exploration). Runs many headless episodes
-      // and reports how often the current policy successfully lands. Great for verifying progress.
+      // Evaluation now uses the exact same stabilized live controller as "AI Control" (SPACE).
+      // This includes per-frame tilt correction (prevents tipping), no-thrust when inverted,
+      // altitude thrust limiting (prevents flying off the top), and the duration hold logic.
+      // The % you see here should now be much closer to the real success rate you observe
+      // when actually letting the AI fly the lander.
       document.getElementById('btn-eval').onclick = async () => {
         if (!ai || !ai.model) {
           updateStatus('Train the AI first!');
@@ -282,20 +286,56 @@
         const EVAL_EPISODES = 50;
         let lands = 0;
         let totalR = 0;
+        const EVAL_EPS = 0.02; // very low exploration
+
+        // We need the LanderPhysics class for fresh sims in the eval loop
+        const { default: LanderPhysics } = await import('./src/LanderPhysics.js');
 
         for (let i = 0; i < EVAL_EPISODES; i++) {
-          // Run with very low exploration (almost greedy policy) on full difficulty
-          const traj = await ai.runEpisode(900, null, false); // forTraining=false, defaults to difficulty=1
-          if (traj.success) lands++;
-          totalR += traj.totalReward;
+          // Fresh sim + full difficulty (hard starts). Matches what runEpisode did for eval.
+          const sim = new LanderPhysics();
+          sim.reset({ training: false, difficulty: 1.0 });
 
-          // Live progress so it doesn't look stuck at 0/50
+          // Clear any hold state between independent eval episodes
+          if (ai._holdRemaining !== undefined) ai._holdRemaining = 0;
+
+          let episodeR = 0;
+
+          for (let t = 0; t < 900; t++) {
+            if (sim.landed || sim.crashed) break;
+
+            const state = sim.getState();
+            const info = sim.getInfo();
+
+            // This is the *live* controller path used by the game when you press
+            // "AI Control" or SPACE. All the guardrails (tilt, inverted, altitude) apply.
+            const actionIdx = ai.getAction(state, info, EVAL_EPS, false);
+
+            let actionObj = {};
+            if (actionIdx === 1) actionObj = { thrust: true };
+            else if (actionIdx === 2) actionObj = { left: true };
+            else if (actionIdx === 3) actionObj = { right: true };
+            else if (actionIdx === 4) actionObj = { thrust: true, left: true };
+            else if (actionIdx === 5) actionObj = { thrust: true, right: true };
+
+            const stepInfo = sim.step(actionObj);
+
+            // Rough reward for the eval report (real training reward is the dense one)
+            if (stepInfo.landed) episodeR += 250 + (stepInfo.landingStats?.quality ?? 0) * 1.5;
+            else if (stepInfo.crashed) episodeR -= 140;
+
+            if (sim.landed || sim.crashed) break;
+          }
+
+          if (sim.landed) lands++;
+          totalR += episodeR;
+
+          // Live progress
           if ((i + 1) % 3 === 0 || i === EVAL_EPISODES - 1) {
             const pct = Math.round(((i + 1) / EVAL_EPISODES) * 100);
             metricsEl.textContent = `Evaluating: ${i + 1}/${EVAL_EPISODES} (lands so far: ${lands}) ${pct}%`;
           }
 
-          // Yield only occasionally (evaluation uses the lower-yield path inside runEpisode already)
           if ((i + 1) % 6 === 0 || i === EVAL_EPISODES - 1) {
             await new Promise(r => setTimeout(r, 0));
           }
@@ -305,7 +345,7 @@
         const avg = (totalR / EVAL_EPISODES).toFixed(1);
 
         metricsEl.textContent = `Eval: ${lands}/${EVAL_EPISODES} successful landings (${rate}%) • avgR ${avg}`;
-        updateStatus(`Evaluation done — ${rate}% success rate. Switch to AI control to watch it land.`);
+        updateStatus(`Evaluation done — ${rate}% success rate (using live stabilized controller). Use SPACE or the button to watch the AI land.`);
 
         setTrainingUI(false);
       };
