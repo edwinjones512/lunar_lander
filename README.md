@@ -33,6 +33,16 @@ npm run dev
 - Play with WASD + R to restart
 - Press SPACE in the game (or use the sidebar buttons) to hand control to the AI
 
+### Training speed notes
+Training data collection (the expensive part) runs many headless `LanderPhysics` episodes + frequent tiny `model.predict` + sampling calls.
+
+Recent changes for speed:
+- Force the `cpu` TensorFlow.js backend (WebGL has high overhead for batch-1 inference + repeated `dataSync` on a tiny net).
+- Use `tf.multinomial` so we only ever synchronize a single integer per decision instead of full probability vectors.
+- Much rarer `await setTimeout(0)` yields inside training episodes (the dominant source of wall-clock overhead while keeping the UI somewhat responsive).
+
+Expect 250 episodes to take roughly 60-150s depending on browser/machine (was ~500s before the above changes). The "Train" buttons deliberately keep the visible Phaser scene running (set to human mode) so you can watch the lander while training happens. For maximum speed you can minimize other browser tabs/activity.
+
 ## Controls
 
 | Key   | Action          |

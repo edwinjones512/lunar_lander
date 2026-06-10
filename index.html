@@ -295,8 +295,10 @@
             metricsEl.textContent = `Evaluating: ${i + 1}/${EVAL_EPISODES} (lands so far: ${lands}) ${pct}%`;
           }
 
-          // yield frequently for responsiveness
-          await new Promise(r => setTimeout(r, 0));
+          // Yield only occasionally (evaluation uses the lower-yield path inside runEpisode already)
+          if ((i + 1) % 6 === 0 || i === EVAL_EPISODES - 1) {
+            await new Promise(r => setTimeout(r, 0));
+          }
         }
 
         const rate = (lands / EVAL_EPISODES * 100).toFixed(1);

@@ -87,6 +87,13 @@ export class LanderAI {
     d.dispose();
     v.dispose();
     dummy.dispose();
+
+    // Force CPU backend for this tiny policy network.
+    // WebGL has very high per-call overhead for batch-1 inference + dataSync on a <3k param net.
+    // CPU (plain JS tensors) is dramatically faster here because we do hundreds of tiny
+    // forward passes per episode during training data collection.
+    await tf.setBackend('cpu');
+    await tf.ready();
     return this;
   }
 
@@ -107,32 +114,23 @@ export class LanderAI {
       valueOut.dispose();
 
       // --- Policy (action) sampling ---
-      const probs = tf.softmax(logits, 1);
-      const probsArr = probs.dataSync();
-
+      // Use tf.multinomial (operates on logits) so we only ever sync a single integer
+      // instead of the full probability distribution. Much cheaper dataSync for tiny actions.
       const eps = (info && (info.landed || info.crashed)) ? 0 : explorationEps;
       let action = 0;
 
       if (Math.random() < eps) {
         action = Math.floor(Math.random() * this.actionSize);
       } else {
-        let r = Math.random();
-        let cum = 0;
-        for (let i = 0; i < probsArr.length; i++) {
-          cum += probsArr[i];
-          if (r <= cum) { action = i; break; }
-        }
+        // multinomial expects unnormalized logits; it does the softmax internally.
+        const sampled = tf.multinomial(logits, 1); // shape [1]
+        action = sampled.dataSync()[0] | 0;
+        // sampled is disposed by tidy
       }
 
       // --- Duration sampling (for sustained thrust / "thruster length") ---
-      const durProbs = tf.softmax(durLogits, 1).dataSync();
-      let durIdx = 0;
-      let r = Math.random();
-      let cum = 0;
-      for (let i = 0; i < durProbs.length; i++) {
-        cum += durProbs[i];
-        if (r <= cum) { durIdx = i; break; }
-      }
+      const durSampled = tf.multinomial(durLogits, 1);
+      let durIdx = durSampled.dataSync()[0] | 0;
       let hold = this.durationOptions[durIdx];
 
       // During *training data collection only*, gently bias towards longer holds
@@ -150,22 +148,7 @@ export class LanderAI {
         }
       }
 
-      logits.dispose();
-      durLogits.dispose();
-
-      // Upright safety filter (only for live / non-training collection)
-      if (!isTrainingCollection && info && typeof info.angle === 'number') {
-        const rawAngle = info.angle;
-        const tiltThreshold = 0.22;
-        if (Math.abs(rawAngle) > tiltThreshold) {
-          const corrective = rawAngle > 0 ? 2 /* left */ : 3 /* right */;
-          if (Math.random() < 0.82) {
-            action = corrective;
-            // When correcting tilt, prefer a short but solid hold so it actually has effect
-            hold = Math.max(2, Math.min(5, hold));
-          }
-        }
-      }
+      // logits, durLogits, input etc. are disposed automatically by the surrounding tf.tidy
 
       return { action, hold };
     });
@@ -178,20 +161,22 @@ export class LanderAI {
   getAction(stateArr, info = null, explorationEps = 0.06, isTrainingCollection = false) {
     if (!this.model) return 0;
 
+    let action;
+
     // Live hold logic: return the held action while it lasts (for player-visible AI control and eval)
     if (!isTrainingCollection && this._holdRemaining > 0) {
       this._holdRemaining--;
-      return this._heldAction;
+      action = this._heldAction;
+    } else {
+      const macro = this._samplePolicyAndDuration(stateArr, info, explorationEps, isTrainingCollection);
+      action = macro.action;
+      if (!isTrainingCollection) {
+        this._heldAction = action;
+        this._holdRemaining = macro.hold - 1; // current frame consumes one
+      }
     }
 
-    const macro = this._samplePolicyAndDuration(stateArr, info, explorationEps, isTrainingCollection);
-
-    if (!isTrainingCollection) {
-      this._heldAction = macro.action;
-      this._holdRemaining = macro.hold - 1; // current frame consumes one
-    }
-
-    return macro.action;
+    return action;
   }
 
   // For training data collection: always get a fresh decision with explicit hold length.
@@ -230,6 +215,11 @@ export class LanderAI {
       return;
     }
     if (!this.model) await this.init();
+
+    if (tf.getBackend() !== 'cpu') {
+      await tf.setBackend('cpu');
+      await tf.ready();
+    }
 
     console.log(`Starting imitation on ${this.humanDemos.length} demos for ${numEpochs} epochs`);
 
@@ -282,7 +272,7 @@ export class LanderAI {
       actionOneHot.dispose();
       durOneHot.dispose();
 
-      if (epoch % 10 === 0) {
+      if (epoch % 25 === 0) {
         await new Promise(r => setTimeout(r, 0));
       }
     }
@@ -373,8 +363,12 @@ export class LanderAI {
         break;
       }
 
-      // Yield periodically
-      if (t % 32 === 0) {
+      // Yield periodically to keep the browser responsive.
+      // For training data collection we yield far less often (the outer train loop
+      // already yields after each episode + after each optimize batch).
+      // The old 32-step yield was the single biggest source of wall-time overhead.
+      const yieldEvery = forTraining ? 300 : 48;
+      if (t > 0 && t % yieldEvery === 0) {
         await new Promise(resolve => setTimeout(resolve, 0));
       }
     }
@@ -424,8 +418,22 @@ export class LanderAI {
   // Train for N episodes using Actor-Critic (policy gradient + value baseline) + entropy + curriculum.
   // Now also trains a duration head so the model can learn to hold thrusters longer (e.g. sustained main thrust
   // to slow descent instead of short pulses that let the lander fall too fast).
+  //
+  // Next big speedup opportunity: vectorized / parallel environment rollouts.
+  // Instead of 1 LanderPhysics + 1 predict per decision, run 8-32 independent sims in lockstep,
+  // gather the states that need a fresh decision, do a single batched predict([N,8]), then
+  // dispatch actions + advance only the sims that need it. With the duration/hold mechanic this
+  // requires a small "which envs are ready for a decision" mask, but it is very doable and
+  // typically gives near-linear scaling on collection (the current dominant cost).
   async train({ episodes = 200, batchSize = 28, onProgress = null } = {}) {
     if (!this.model) await this.init();
+
+    // Ensure we're on the fast CPU backend for the collection + update loop.
+    // (init() already forces it, but this guards re-entrancy or external backend switches.)
+    if (tf.getBackend() !== 'cpu') {
+      await tf.setBackend('cpu');
+      await tf.ready();
+    }
 
     let totalReward = 0;
     let successes = 0;
